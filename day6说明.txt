@@ -1,0 +1,194 @@
+============================================================
+Day 6 学习笔记：流式输出（Streaming + TTFT）与 JSONL 全链路追踪
+============================================================
+
+一、Day 6 全局目标 & 与前面 5 天的串联
+------------------------------------------------------------
+
+1. 六天演化路线（从“能异步跑稳”升级到“用户体验佳、线上可观测”）：
+   - Day 1（大脑）：结构化 JSON 输出 + Pydantic 校验。
+   - Day 2（手脚）：单次 Function Calling + safe_path 路径隔离。
+   - Day 3（心脏）：ReAct 多步自主循环 + HITL 审批 + Token 统计 + 多轮记忆。
+   - Day 4（重武器）：Python 子进程代码执行器 + Tavily 联网搜索 + 输出截断保护。
+   - Day 5（工程防弹衣）：AsyncOpenAI + asyncio.to_thread/gather 并发 + 超时退避重试。
+   - Day 6（生产化交付）：
+     1) 流式交互与 TTFT 测量：开启 stream=True，把生成长回复时“黑屏干等 10 秒”变成
+        “半秒打字机实时吐字”，并按 index 完美拼装流式碎片化的并发 tool_calls；
+     2) 全链路黑匣子日志：手写 TraceLogger，把每次运行的生命周期事件追加写入
+        logs/trace_*.jsonl，拥有类似 Langfuse 的排错与复盘审计能力。
+
+2. 流式数据包（SSE Chunk）生命轨迹（假设同时带文本/工具与 usage）：
+   [请求发出 t0] stream=True, stream_options={"include_usage": True}
+     │
+     ├──► 包 1~N（文本或工具碎片）：choices=[Choice(delta=...)] , usage=None
+     │      ├─ 若 delta.content 非空 -> 首次记录 ttft_ms，print(..., end="", flush=True) 实时吐字，
+     │      │                          同时 append 进 content_parts 留作多轮记忆
+     │      └─ 若 delta.tool_calls 非空 -> 按 tc_delta.index 放入 tool_calls_map 桶里逐段 += 拼接
+     │
+     └──► 末尾尾巴包（账单包）：choices=[] , usage=Usage(prompt_tokens, completion_tokens)
+            └─ 先抄走 usage 的输入/输出 Token -> 再判断 if not chunk.choices: continue 安全跳过
+
+3. TraceLogger 全链路 JSONL 埋点生命线：
+   run_start (user_query)
+     └─► llm_step (step, ttft_ms, latency_ms, prompt_tokens, completion_tokens, tool_count)
+           └─► tool_call (step, tool, args, approved, result_preview)  [每个工具一条]
+                 └─► ...（多步循环）...
+                       └─► run_summary (total_steps, total_latency_ms, total_prompt_tokens, total_completion_tokens)
+
+
+============================================================
+二、Day 6 你的 10 个核心提问与深度解析（Q&A）
+============================================================
+
+Q1：Day 6 到底要解决哪两个痛点？新代码和新参数/工具分别怎么解决？
+------------------------------------------------------------
+Day 5 虽然能并发、能重试，但还有两个上线前必须跨过去的门槛：
+1) 痛点 ①（黑屏干等）：非流式下模型写 500 字要憋 10 秒才一次性显示，用户以为卡死了。
+   - 解法：开启 API 参数 stream=True，用 async for chunk in stream 实时接包、
+     print(..., end="", flush=True) 打字机输出，并掐表记录首字延迟 TTFT；
+   - 连带解决两个连锁坑：用 tool_calls_map 按 index 拼回被切碎的工具参数；
+     用 stream_options={"include_usage": True} 拿到流式模式默认隐藏的 Token 账单。
+2) 痛点 ②（关掉终端死无对证）：Day 5 的耗时、Token、审批记录全靠终端 print，关窗就没。
+   - 解法：用 TraceLogger 把每一步关键事件以 JSONL 格式追加写入 logs/trace_*.jsonl，
+     随时可回溯排错，也方便日后用 pandas 统计平均耗时和成本。
+
+
+Q2：printed_text、async for、getattr(chunk, "usage", None)、if not chunk.choices: continue 分别是干嘛的？为什么顺序不能反？
+------------------------------------------------------------
+- printed_text = False：
+  因为流式打印用了 end="" 关掉了自动换行，立这个布尔旗子记录本轮有没有往屏幕打过字：
+  打过字（True）就在流结束后补一个 print() 换行；纯调工具一字未吐（False）就不多打空行。
+- async for chunk in stream:：
+  异步“接自来水”循环。服务器每推来一小包就醒来执行一轮，包还没到就挂起不阻塞事件循环。
+- getattr(chunk, "usage", None) is not None：
+  安全取属性（等价于 chunk.usage，但万一某厂商的包没有 .usage 属性也不会报 AttributeError）。
+  流式传输中只有最后的“账单尾巴包”才带 usage，其余包都是 None，因此判非空后再抄走 Token 数。
+- if not chunk.choices: continue：
+  末尾尾巴包只送账单、不带对话内容，所以它的 chunk.choices 是空列表 []。
+  跳过它能防止下一行写 chunk.choices[0].delta 时触发 IndexError: list index out of range。
+- 【为什么先后顺序绝对不能反？】
+  如果把 if not chunk.choices: continue 写在前面，最后的尾巴包刚一进来就会因为 choices==[]
+  被直接跳过，导致下面的 usage 抄写永远执行不到，Token 统计永远是 0！
+
+
+Q3：delta.content 分支里 ttft_ms、end="" + flush=True、content_parts.append 是怎么配合工作的？
+------------------------------------------------------------
+- if ttft_ms is None: ttft_ms = (time.perf_counter() - t0) * 1000：
+  ttft_ms 初始是 None。只有“第一丁点内容”到达的那一瞬间会进入判断并掐表锁住首字延迟，
+  后面几百个字到达时 ttft_ms 已不再是 None，自然跳过，从而精准测出 TTFT。
+- print(delta.content, end="", flush=True)：
+  end="" 防止每来两个字就换行；flush=True 强制跳过终端行缓冲、立刻把字冲刷到屏幕上
+  （不加 flush=True 的话，关了换行后文字会憋在内存缓冲区里直到最后才一起蹦出来）。
+- content_parts.append(delta.content)：
+  边打印边把碎片攒进列表，流结束再用 "".join(content_parts) 拼成完整回复。
+  相比在循环里反复写 full_text += delta.content（每次都要新建字符串拷贝旧内存），
+  列表 append + join 是更高效、更地道的 Python 写法。
+
+
+Q4：delta.tool_calls 分支里为什么要用 tool_calls_map 按 index 拼装？三个 if 判空分别在防什么错？
+------------------------------------------------------------
+- 为什么按 index 分桶拼装：
+  开启 stream=True 后，模型调工具指令也是切碎分批推过来的，且 id 和 name 通常只在首包发送，
+  后面传参碎片包里 id 和 name 全是 None；若一轮并发调 2 个工具，index=0 和 index=1 的碎片还会穿插抵达。
+  所以把 tool_calls_map 当成“一排带编号的快递柜”，以 idx = tc_delta.index 作柜号各自 += 接龙还原。
+- 三个防御性 if 的作用：
+  1) if tc_delta.id: -> 只有首包带真实 id，后续包是 None，不判空会把已有 id 覆盖成 None！
+  2) if tc_delta.function and tc_delta.function.name: -> 先防 function 为 None 时取 .name 报 AttributeError，
+     再防 name 为 None 时与字符串 += 报 TypeError。
+  3) if tc_delta.function and tc_delta.function.arguments: -> 同理，安全拼接一段段 JSON 参数碎片。
+
+
+Q5：tool_calls_list = [tool_calls_map[i] for i in sorted(tool_calls_map)] 是什么意思？为什么拼碎片用字典、发 API 却要转列表？
+------------------------------------------------------------
+- 这是一句列表推导式，等价于：
+    tool_calls_list = []
+    for i in sorted(tool_calls_map):
+        tool_calls_list.append(tool_calls_map[i])
+- sorted(tool_calls_map) 会取出字典的所有键（0, 1, 2...）并从小到大排好序，再依次取出对应工具字典组成列表。
+- 原因：拼碎片时需要靠 index 快速定位“几号柜”，用字典最顺手；但 OpenAI/DeepSeek API 规定
+  assistant 消息里的 "tool_calls" 必须是一个有序列表，不能传字典。没调工具时它会干净地生成空列表 []。
+
+
+Q6：assistant_msg: dict = {"role": "assistant", "content": full_content} 里的 : dict 和手动拼字典有什么讲究？
+------------------------------------------------------------
+- 语法层面（: dict 类型注解）：
+  如果不写 : dict，IDE 看初始键值都是字符串会将其推断成 dict[str, str]，下一行往里塞列表
+  assistant_msg["tool_calls"] = tool_calls_list 时就会划黄线报错。加上 : dict 即可兼容多种值类型。
+- 业务层面（手动拼标准消息）：
+  非流式时 SDK 自动替你返回了现成的 ChatCompletionMessage 对象；流式时 SDK 只给碎片不给成品对象，
+  因此必须自己按照 API 规范拼回 {"role": "assistant", "content": ..., "tool_calls": ...} 塞回 messages。
+
+
+Q7：对象和字典有什么区别？Day 5 的 assistant_msg 对象具体长什么样，和 Day 6 的纯字典怎么一一对应？
+------------------------------------------------------------
+- 核心 4 点区别：
+  1) 取值语法：对象用点号（tc.id / tc.function.name）；字典用方括号或 .get（tc["id"] / tc["function"]["name"]）。
+  2) 能力差异：对象既能存数据又带专属方法（如 tracer.log()）；字典只存键值对数据。
+  3) 严谨度：对象字段固定、IDE 能自动补全标红；字典自由但键名拼错运行时才报 KeyError。
+  4) JSON 序列化：字典可直接 json.dumps() 发网或写日志；对象（如 Pydantic 模型）需先 .model_dump() 转成字典。
+- 结构一一对应示例（调工具场景）：
+  - Day 5 对象：ChatCompletionMessage(content='', role='assistant', tool_calls=[ChatCompletionMessageToolCall(id='call_01', type='function', function=Function(name='web_search', arguments='...'))])
+  - Day 6 字典：{"role": "assistant", "content": "", "tool_calls": [{"id": "call_01", "type": "function", "function": {"name": "web_search", "arguments": "..."}}]}
+  （小彩蛋：OpenAI SDK 对象底层也是 Pydantic BaseModel，调 .model_dump(exclude_none=True) 就会变成一模一样的字典。）
+
+
+Q8：TraceLogger 里的 **fields、isoformat、open("a")、ensure_ascii=False、JSONL 分别起什么作用？为什么一开始 logs/ 里什么都没有？
+------------------------------------------------------------
+- **fields：
+  定义在 def log(self, event: str, **fields) 里是“收集任意关键字参数打包成字典”；
+  写在 record = {..., **fields} 里是“把字典展开合并进去”，两者配合让 log() 接口极度灵活。
+- isoformat(timespec="milliseconds")：生成带毫秒的标准时间字符串（如 2026-12-17T17:14:03.125）。
+- open("a", encoding="utf-8") + "\n"（JSONL 格式）：
+  每行一条独立 JSON，追加写入并立刻关闭刷盘。相比把整场运行塞进一个大 .json 数组，
+  .jsonl 即使在任务跑到一半崩溃时，前面已落盘的步骤记录也不会因为缺少末尾 "]" 而全文件报废。
+- ensure_ascii=False：保证中文原样输出，不变成 \u4e2d\u6587 乱码转义符。
+- 为什么一开始 logs/ 是空的？
+  因为最初只写了 tracer = TraceLogger()，__init__ 只拼出了 self.filepath 路径名、并不会建文件；
+  必须真正调用 tracer.log("run_start", ...) / ("llm_step", ...) / ("tool_call", ...) / ("run_summary", ...)
+  4 处埋点后，硬盘上才会生成并写入日志文件。
+
+
+Q9：为什么提问只让对比概念，Agent 却擅自调了 write_file 和 run_python？
+------------------------------------------------------------
+- 你亲眼撞上了 Agent 工程经典现象：Tool Over-triggering（工具过度触发 / 拿了锤子看啥都是钉子）。
+- 原因复盘：你在提问里说了“400 字左右”，而 system 提示词里又强硬规定“凡涉及统计或计算优先调 run_python”。
+  模型为了保证字数精确在 400 字左右，老老实实先调 write_file 落盘，再调 run_python 写正则数中文字符（431 字）。
+- 工程解法：写 System Prompt 不仅要写“能用什么工具”，更要明确写清“什么时候不要用工具”——
+  规定普通知识问答、概念对比直接自然语言回答，不要擅自写文件，也不要仅为数字符数去调 run_python。
+
+
+Q10：if answer.startswith("达到最大步数限制"): 是什么意思？为什么不用在 main() 里重复打印 answer？
+------------------------------------------------------------
+- .startswith(...) 是 Python 字符串方法，判断字符串是不是以指定前缀开头（返回 True/False）。
+- 原因：正常完成任务时，最终答复已经在 stream_llm_with_retry 里打字机式流式打印过一遍了，
+  如果在 main() 里再 print(answer)，屏幕就会出现一模一样的两遍文本；
+  只有撞满 max_steps 触发兜底字符串返回时，前面没有流式打印过它，才需要额外打印提醒用户。
+
+
+============================================================
+三、Day 6 实操注意事项 & 踩坑清单
+============================================================
+
+1. 【实操抓出的缩进 Bug】tracer.log("tool_call", ...) 必须在 for tc in tool_calls: 循环内部！
+   - 如果不小心少缩进了 4 个空格、放到了 for tc 循环外面，那么当一轮并发调用了 3 个工具时，
+     循环结束后只会对最后一个 tc 执行一次 tracer.log，前面 2 个工具的调用记录会悄无声息地丢失！
+
+2. 【冷门分支隐藏 Bug 提醒】对象切字典后，必须全文件统一改用 tc["id"] / tc["function"]["name"]：
+   - 千万检查 HITL 敲 n 拒绝的分支、出错兜底分支等平时不常走到的代码路径，不要漏下残留的 tc.id（点号），
+     否则平时敲 y 全绿，一旦上线或测试敲一次 n 就会当场 AttributeError 崩溃。
+
+3. 【.gitignore 拼写一致铁律】目录名必须与代码严格一致：
+   - 代码里写的是 LOGS_DIR = Path("logs")，.gitignore 里如果写成 log/（少了 s）就会完全失效，
+     导致推 GitHub 时把一堆本地日志传上去。务必核对改成 logs/。
+
+4. 流式模式拿 Token 账单的两条铁律：
+   - 必须传 stream_options={"include_usage": True}；
+   - 循环里必须“先判断 getattr(chunk, 'usage', None) 再判断 if not chunk.choices: continue”。
+
+5. 空列表陷阱：
+   - 本轮没有调用工具时，手动组装的 assistant_msg 字典里绝对不要塞入 "tool_calls": []，
+     必须用 if tool_calls_list: 判断非空再添加，否则 API 会报 400 Bad Request。
+
+6. Day 7 预告（Week 1 收官）：
+   - 明天我们将用 pytest + pytest-asyncio 给整个 Week 1 写一套“不花一分钱、0.5 秒跑完”的
+     Mock 自动化单元测试（测路径越权拦截、Schema 生成、工具异常自愈、步数上限、HITL 拒绝等）。

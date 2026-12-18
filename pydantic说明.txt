@@ -1,0 +1,22 @@
+1. TaskPlan.model_json_schema() —— 生成图纸（Python 字典）
+
+这是 Pydantic BaseModel 自带的方法，它会自动把你前面写的 TaskPlan 类翻译成一个标准图纸（此时还是 Python 字典 dict），长这样：
+
+python
+{
+    "properties": {
+        "goal": {"description": "用户想达成的核心目标", "type": "string"},
+        "steps": {"description": "按顺序拆解后的 3 到 5 个具体执行步骤", "items": {"type": "string"}, "type": "array"},
+        "difficulty": {"description": "任务难度：easy / medium / hard", "type": "string"}
+    },
+    "required": ["goal", "steps", "difficulty"],
+    "type": "object"
+}
+
+你看，你之前写的 Field(description=...) 全都被自动收集进来了！
+
+2. json.dumps(..., ensure_ascii=False) —— 字典转成纯文本字符串
+json.dumps(...)（dump string 的缩写）：把上面那个 Python 字典，正式转成一段纯文本 JSON 字符串，存进 schema_text。
+为什么要加 ensure_ascii=False？
+Python 默认会把中文转成这种天书编码："\u7528\u6237\u60f3\u8fbe\u6210"；
+加上 ensure_ascii=False，就能原样保留中文，既方便你打印调试，又更省 Token、大模型读得也更准。

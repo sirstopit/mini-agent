@@ -1,0 +1,2 @@
+今天是 Agent 自学 Day 2
+正在实现安全读取本地文件的 Function Calling 工具
