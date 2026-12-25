@@ -230,7 +230,7 @@ async def run_tool_async(tc: dict) -> tuple[str, str]:
     t0 = time.perf_counter()
     print(f"  [{now_str()}] ▶ 开始执行: {tc['function']['name']}({tc['function']['arguments']})")
 
-    # 【核心面试考点】day4_tools 里的 tavily/subprocess 都是同步阻塞 IO，
+    # 【异步并发关键】day4_tools 里的 tavily/subprocess 都是同步阻塞 IO，
     # 必须通过 asyncio.to_thread 丢进后台线程池运行，才能不阻塞主事件循环实现真并发！
     # 注意：execute_tool 传的是函数本体（不加括号），参数用逗号跟在后面传入。
     result = await asyncio.to_thread(

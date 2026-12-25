@@ -1,5 +1,5 @@
 """
-Day 7 工具层单元测试（tests / test_tools.py）
+Day 7 工具层单元测试（test/test_tools.py）
 
 使用说明：
 1. pytest 自动发现规则：只要文件名以 test_ 开头、测试函数名也以 test_ 开头，

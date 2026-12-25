@@ -1,5 +1,5 @@
 """
-Day 7 Agent 主循环单元测试（test / test_agent.py）
+Day 7 Agent 主循环单元测试（test/test_agent.py）
 
 核心技术原理（零成本、离线、100% 可复现测试异步 Agent）：
 1. 依赖 pytest-asyncio + 根目录 pytest.ini（asyncio_mode = auto），可直接写 async def 测试异步循环；

@@ -92,7 +92,7 @@ def run_agent(messages: list, max_steps: int = 10) -> str:
             # 后面才能追加对应的 role="tool" 结果消息，否则接口会报 400 错误。
             messages.append(assistant_msg)
 
-            # 记录并打印本轮 Token 消耗：你会观察到 prompt_tokens 随着上下文变长一轮比一轮大
+            # 记录并打印本轮 Token 消耗：可直观观察 prompt_tokens 随上下文累积逐轮增长的趋势
             p_tok = response.usage.prompt_tokens
             c_tok = response.usage.completion_tokens
             total_prompt_tokens += p_tok
